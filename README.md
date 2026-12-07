@@ -1,6 +1,59 @@
 # BigDataFlink
 Анализ больших данных - лабораторная работа №3 - Streaming processing с помощью Flink
 
+[Отчёт о выполненной работе](REPORT.md)
+
+## Запуск для проверки
+
+```sh
+docker-compose up
+```
+
+При первом запуске Docker скачает образы, а Maven соберёт Java-задание внутри контейнера. Издатель отправит 10 000 JSON-сообщений в топик Kafka `sales`. Flink обработает их и запишет звезду в PostgreSQL. Дождитесь строки **`Flink ready`** в журнале. Она означает, что сервис `verify` сверил все 10 000 продаж с CSV. После этого `verify` завершится с кодом 0, а задание Flink останется в состоянии `RUNNING` и продолжит принимать сообщения.
+
+| Что открыть | Где смотреть |
+| --- | --- |
+| [Flink Dashboard](http://localhost:8085) | Джоба **Sales from Kafka to PostgreSQL**, операторы и контрольные точки |
+| [PostgreSQL в Adminer](http://localhost:8083/?pgsql=postgres&username=lab&db=flink_lab&ns=mart) | Сервер `postgres`, база `flink_lab`, логин и пароль `lab`. В схеме `mart` доступны `fact_sale` и шесть измерений. |
+
+После обработки запрос в Adminer должен показать **10 000 продаж**, **54 623 единицы** и **2 529 852,12** общей суммы.
+
+```sql
+SELECT count(*) AS sales, sum(quantity) AS units_sold, sum(total_price) AS revenue
+FROM mart.fact_sale;
+```
+
+## Как устроен поток
+
+- [Издатель](producer/publish.py) читает CSV с учётом многострочных полей. Каждая строка становится одним сообщением с ключом `номер_файла:id`. Номер `0` соответствует `MOCK_DATA.csv`.
+- [Flink](flink/src/main/java/lab/SalesJob.java) читает Kafka с начала топика при запуске без сохранённого состояния. Он извлекает факт и шесть измерений, вычисляет календарные поля и передаёт записи в PostgreSQL через JDBC.
+- [Процедура записи](postgres/scripts/02_writer.sql) атомарно сохраняет измерения и факт из одного сообщения. Ключ продажи состоит из номера файла и исходного ID. Повторная доставка сообщения оставляет первую запись с этим ключом.
+- [Проверка](producer/verify.py) ждёт, пока работающая джоба подтвердит смещение последнего сообщения в Kafka при завершении контрольной точки. Затем она соединяет факт с шестью измерениями, сверяет каждое поле с CSV и проверяет календарь и суммы.
+- Многострочные описания товаров в CSV хранятся с переносами LF. При проверке томов от прежних запусков в Windows переход строки CRLF внутри описания считается тем же переносом.
+
+```mermaid
+erDiagram
+    dim_date ||--o{ fact_sale : "sale_date"
+    dim_customer ||--o{ fact_sale : "source_file, customer_id"
+    dim_seller ||--o{ fact_sale : "source_file, seller_id"
+    fact_sale }o--|| dim_product : "source_file, product_id"
+    fact_sale }o--|| dim_store : "store_email"
+    fact_sale }o--|| dim_supplier : "supplier_email"
+```
+
+### Повторная отправка и проверка
+
+После первого запуска можно повторно отправить данные в работающий поток и выполнить сверку.
+
+```sh
+docker-compose run --rm --no-deps producer
+docker-compose run --rm --no-deps verify
+```
+
+PostgreSQL доступен внешним клиентам на `localhost:5435`. Команда `docker compose up` подходит для современного плагина Compose. Остановить лабораторную с сохранением данных можно командой `docker-compose down`.
+
+## Исходное задание
+
 Одним из самых популярных фреймворков для работы со streaming processing является Apache Flink. Apache Flink - мощный фреймворк, который предлагает широкий набор функциональности для простого написания streaming processing.
 
 Что необходимо сделать? 
@@ -13,7 +66,7 @@
 Какие данные отправляются в PostgreSQL?
  - Трансформированные данные в модель данных звезда.
 
-![Лабораторная работа №3](https://github.com/user-attachments/assets/d3c1544d-3fe6-4c15-b673-9aa5d27dbd76)
+![Исходная схема задания. Десять CSV проходят через издателя, Kafka и Flink в звезду PostgreSQL.](diagrams/assignment.png)
 
 
 Алгоритм:

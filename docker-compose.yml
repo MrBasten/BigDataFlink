@@ -1,0 +1,135 @@
+name: bigdataflink
+
+x-flink: &flink
+  build: ./flink
+  environment:
+    JAVA_TOOL_OPTIONS: "-XX:ActiveProcessorCount=2"
+    KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    KAFKA_TOPIC: sales
+    POSTGRES_URL: jdbc:postgresql://postgres:5432/flink_lab
+    POSTGRES_USER: lab
+    POSTGRES_PASSWORD: lab
+    FLINK_PROPERTIES: |
+      jobmanager.rpc.address: jobmanager
+      jobmanager.bind-host: 0.0.0.0
+      rest.bind-address: 0.0.0.0
+      taskmanager.bind-host: 0.0.0.0
+      jobmanager.memory.process.size: 1024m
+      taskmanager.memory.process.size: 1024m
+      taskmanager.numberOfTaskSlots: 2
+      parallelism.default: 1
+
+services:
+  kafka:
+    image: apache/kafka:3.9.1
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: "-Xms128m -Xmx256m"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "kafka:9092", "--list"]
+      interval: 5s
+      timeout: 10s
+      retries: 18
+
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_DB: flink_lab
+      POSTGRES_USER: lab
+      POSTGRES_PASSWORD: lab
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5435}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql
+      - ./postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          PGPASSWORD=$$POSTGRES_PASSWORD psql -X -w -h 127.0.0.1
+          -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -Atqc
+          "SELECT to_regprocedure('mart.write_sale(jsonb)') IS NOT NULL" | grep -qx t
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  producer:
+    build:
+      context: ./producer
+      target: producer
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: sales
+    volumes:
+      - ./исходные данные:/source-data:ro
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  jobmanager:
+    <<: *flink
+    command: ["standalone-job", "--job-classname", "lab.SalesJob"]
+    ports:
+      - "127.0.0.1:${FLINK_PORT:-8085}:8081"
+    depends_on:
+      producer:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+
+  taskmanager:
+    <<: *flink
+    command: ["taskmanager"]
+    depends_on:
+      jobmanager:
+        condition: service_started
+
+  verify:
+    build:
+      context: ./producer
+      target: verify
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: sales
+      PGHOST: postgres
+      PGDATABASE: flink_lab
+      PGUSER: lab
+      PGPASSWORD: lab
+      PGCONNECT_TIMEOUT: "3"
+    volumes:
+      - ./исходные данные:/source-data:ro
+      - ./postgres/scripts/verify.sql:/checks/verify.sql:ro
+      - ./producer/verify.py:/app/verify.py:ro
+      - ./producer/reconstruct.sql:/app/reconstruct.sql:ro
+    depends_on:
+      taskmanager:
+        condition: service_started
+
+  adminer:
+    image: adminer:5-standalone
+    environment:
+      ADMINER_DEFAULT_SERVER: postgres
+    ports:
+      - "127.0.0.1:${ADMINER_PORT:-8083}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  kafka_data:
+  postgres_data:
